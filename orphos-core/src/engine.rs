@@ -419,6 +419,11 @@ impl TrainedOrphos {
         self.training.as_ref()
     }
 
+    /// Consumes the trained instance and returns the underlying Training data.
+    pub fn into_training(self) -> Training {
+        self.training.expect("TrainedOrphos always has training")
+    }
+
     /// Finds genes in a single genome sequence using the trained model.
     ///
     /// Uses dynamic programming to find the optimal set of non-overlapping genes
@@ -1261,6 +1266,60 @@ impl OrphosAnalyzer {
         })
     }
 
+    /// Finds genes in a sequence using a pre-computed training model.
+    ///
+    /// Used for multi-contig single-genome mode: train once on all contigs,
+    /// then call this per contig. The sequence is number 1; see
+    /// [`Self::analyze_numbered_sequence_with_training`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OrphosError`] if gene prediction fails.
+    pub fn analyze_sequence_bytes_with_training(
+        &self,
+        sequence: &[u8],
+        header: String,
+        description: Option<String>,
+        training: Training,
+    ) -> Result<OrphosResults, OrphosError> {
+        self.analyze_numbered_sequence_with_training(sequence, header, description, 1, training)
+    }
+
+    /// [`Self::analyze_sequence_bytes_with_training`] for the sequence number
+    /// `sequence_number` of its input, counted from 1, as in
+    /// [`Self::analyze_numbered_sequence`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OrphosError`] if gene prediction fails.
+    pub fn analyze_numbered_sequence_with_training(
+        &self,
+        sequence: &[u8],
+        header: String,
+        description: Option<String>,
+        sequence_number: usize,
+        training: Training,
+    ) -> Result<OrphosResults, OrphosError> {
+        let sequence_length = sequence.len();
+        let encoded_sequence = self.encode_sequence(sequence);
+        let trained_orphos = TrainedOrphos::new(self.config.clone(), training);
+        let genes = trained_orphos.find_genes_single(&encoded_sequence, sequence_number)?;
+        let num_genes = genes.len();
+        Ok(OrphosResults {
+            genes,
+            training_used: Arc::new(trained_orphos.into_training()),
+            sequence_info: SequenceInfo {
+                number: sequence_number,
+                length: sequence_length,
+                gc_content: encoded_sequence.gc_content,
+                num_genes,
+                header,
+                description,
+            },
+            metagenomic_model: None,
+        })
+    }
+
     /// Encodes a sequence to bitmap format for efficient processing.
     ///
     /// Converts the DNA sequence into a compact binary representation that
@@ -2039,5 +2098,125 @@ mod tests {
 
         // Should either handle gracefully or return appropriate error
         let _ = result;
+    }
+
+    #[test]
+    fn test_into_training_preserves_fields() {
+        let config = OrphosConfig::default();
+        let training = Training {
+            gc_content: 0.47,
+            translation_table: 4,
+            ..Training::default()
+        };
+
+        let trained = TrainedOrphos::new(config, training);
+        let recovered = trained.into_training();
+
+        assert!((recovered.gc_content - 0.47).abs() < 1e-9);
+        assert_eq!(recovered.translation_table, 4);
+    }
+
+    #[test]
+    fn test_into_training_after_train_single_genome() {
+        let seq = create_training_sequence();
+        let encoded = create_encoded_sequence_for_test(&seq);
+        let expected_gc = encoded.gc_content;
+
+        let mut untrained = UntrainedOrphos::new();
+        let trained = untrained.train_single_genome(&encoded).unwrap();
+        let training = trained.into_training();
+
+        assert!((training.gc_content - expected_gc).abs() < 1e-9);
+        assert!((0.0..=1.0).contains(&training.gc_content));
+    }
+
+    #[test]
+    fn test_analyze_sequence_bytes_with_training_basic() {
+        let seq = create_training_sequence();
+        let encoded = create_encoded_sequence_for_test(&seq);
+
+        let mut untrained = UntrainedOrphos::new();
+        let training = untrained
+            .train_single_genome(&encoded)
+            .unwrap()
+            .into_training();
+
+        let analyzer = OrphosAnalyzer::new(OrphosConfig::default());
+        let result = analyzer
+            .analyze_sequence_bytes_with_training(
+                &seq,
+                "my_contig".to_string(),
+                Some("a description".to_string()),
+                training,
+            )
+            .unwrap();
+
+        assert_eq!(result.sequence_info.header, "my_contig");
+        assert_eq!(
+            result.sequence_info.description,
+            Some("a description".to_string())
+        );
+        assert_eq!(result.sequence_info.length, seq.len());
+        assert!(result.metagenomic_model.is_none());
+        assert_eq!(result.sequence_info.num_genes, result.genes.len());
+        assert!(!result.genes.is_empty());
+    }
+
+    #[test]
+    fn test_analyze_numbered_sequence_with_training_numbers_genes() {
+        let seq = create_training_sequence();
+        let encoded = create_encoded_sequence_for_test(&seq);
+
+        let mut untrained = UntrainedOrphos::new();
+        let training = untrained
+            .train_single_genome(&encoded)
+            .unwrap()
+            .into_training();
+
+        let analyzer = OrphosAnalyzer::new(OrphosConfig::default());
+        let result = analyzer
+            .analyze_numbered_sequence_with_training(&seq, "third".to_string(), None, 3, training)
+            .unwrap();
+
+        assert_eq!(result.sequence_info.number, 3);
+        assert!(!result.genes.is_empty());
+        assert!(
+            result
+                .genes
+                .iter()
+                .all(|gene| gene.annotation.identifier.starts_with("3_"))
+        );
+    }
+
+    #[test]
+    fn test_analyze_sequence_bytes_with_training_matches_standard_path() {
+        let seq = create_training_sequence();
+        let encoded = create_encoded_sequence_for_test(&seq);
+        let config = OrphosConfig::default();
+
+        // Extract training produced from this sequence
+        let mut untrained = UntrainedOrphos::new();
+        let training = untrained
+            .train_single_genome(&encoded)
+            .unwrap()
+            .into_training();
+
+        // Two-phase path
+        let analyzer = OrphosAnalyzer::new(config.clone());
+        let result_two_phase = analyzer
+            .analyze_sequence_bytes_with_training(&seq, "test".to_string(), None, training)
+            .unwrap();
+
+        // One-shot path (trains internally on the same sequence — deterministic)
+        let analyzer2 = OrphosAnalyzer::new(config);
+        let result_one_shot = analyzer2
+            .analyze_sequence_bytes(&seq, "test".to_string(), None)
+            .unwrap();
+
+        assert_eq!(result_two_phase.genes.len(), result_one_shot.genes.len());
+        assert_eq!(
+            result_two_phase.sequence_info.length,
+            result_one_shot.sequence_info.length
+        );
     }
 }
